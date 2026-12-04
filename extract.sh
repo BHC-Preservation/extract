@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Extract the Colonies 1.3.13 web layer (www/ + Info.plist + config.xml) from your own copy of the app,
+# Extract the Colonies web layer (www/ + Info.plist + config.xml) from your own copy of the app,
 # verify it against SHA256SUMS and deobfuscate index.min.js with webcrack.
+# iOS/macOS 1.3.13 is the reference; Android 1.3.15 (.apk) is supported too, with its own checksums.
 #
 # Usage:
 #   ./extract.sh [SOURCE] [OUT_DIR]
@@ -10,7 +11,8 @@
 #   - the inner iOS bundle:                     .../Colonies.app/Wrapper/Colonies.app
 #   - an .ipa you downloaded yourself (e.g. with ipatool)
 #   - a .zip of the macOS app (e.g. made with `ditto -c -k --keepParent`)
-# OUT_DIR (default: ./out) gets app-snapshot/ and deob/.
+#   - the Android base .apk, 1.3.15 (e.g. `adb shell pm path <package>`, then `adb pull` of base.apk)
+# OUT_DIR (default: ./out, ./out-android for an .apk) gets app-snapshot/ and deob/.
 #
 # Only www/ is needed; it is not FairPlay-encrypted. The native binary is never copied.
 # Set SKIP_DEOB=1 to skip webcrack.
@@ -18,7 +20,16 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="${1:-/Applications/Colonies.app}"
-OUT="${2:-$HERE/out}"
+case "$SRC" in *.apk|*.APK) PLATFORM=android ;; *) PLATFORM=ios ;; esac
+if [ "$PLATFORM" = android ]; then
+  OUT="${2:-$HERE/out-android}"
+  SUMS="$HERE/SHA256SUMS-android"
+  # webpack module IDs differ from iOS; names.json is keyed by iOS IDs and translated through this file
+  MODMAP="$HERE/android-1.3.15.json"
+else
+  OUT="${2:-$HERE/out}"
+  SUMS="$HERE/SHA256SUMS"
+fi
 EXPECTED_VERSION="1.3.13"
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -35,14 +46,18 @@ if [ -d "$SRC" ]; then
   SEARCH="$SRC"
 else
   case "$SRC" in
-    *.ipa|*.zip|*.IPA|*.ZIP) ;;
-    *) die "unsupported source (expected a directory, .ipa or .zip): $SRC" ;;
+    *.ipa|*.zip|*.IPA|*.ZIP|*.apk|*.APK) ;;
+    *) die "unsupported source (expected a directory, .ipa, .zip or .apk): $SRC" ;;
   esac
   TMP="$(mktemp -d)"
   info "unpacking $SRC"
-  # Only the bits we need; skip AppleDouble files.
-  unzip -q "$SRC" '*/www/*' '*/Info.plist' '*/config.xml' -x '__MACOSX/*' -d "$TMP" \
-    || die "unzip failed"
+  # Only the bits we need; skip AppleDouble files. (APK: config.xml is compiled binary XML, so www/ only.)
+  if [ "$PLATFORM" = android ]; then
+    unzip -q "$SRC" 'assets/www/*' -d "$TMP" || die "unzip failed (a split APK? use base.apk)"
+  else
+    unzip -q "$SRC" '*/www/*' '*/Info.plist' '*/config.xml' -x '__MACOSX/*' -d "$TMP" \
+      || die "unzip failed"
+  fi
   SEARCH="$TMP"
 fi
 
@@ -52,6 +67,13 @@ INDEX="$(find "$SEARCH" -path '*/www/js/index.min.js' -not -path '*/__MACOSX/*' 
 APP="$(dirname "$(dirname "$(dirname "$INDEX")")")"
 if [ -n "$TMP" ]; then info "app bundle: (archive)/${APP#"$TMP"/}"; else info "app bundle: $APP"; fi
 
+if [ "$PLATFORM" = android ]; then
+  # The binary manifest needs aapt2 to read, so identify the build by its bundle instead.
+  have="$(shasum -a 256 "$INDEX" | cut -d' ' -f1)"
+  want="$(grep '  app-snapshot/www/js/index.min.js$' "$SUMS" | cut -d' ' -f1)"
+  [ "$have" = "$want" ] && info "Android 1.3.15 bundle" \
+    || echo "warning: index.min.js is not the Android 1.3.15 one (checksums and module numbers will not match)" >&2
+else
 [ -f "$APP/Info.plist" ] || die "Info.plist missing in $APP"
 VERSION="$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APP/Info.plist" 2>/dev/null \
   || python3 -I -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["CFBundleShortVersionString"])' "$APP/Info.plist")"
@@ -60,21 +82,22 @@ BUNDLE_ID="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$APP/Info.pli
 info "bundle $BUNDLE_ID, version $VERSION"
 [ "$BUNDLE_ID" = "com.threeheadedmonster.beyondhumanity.colonies.companion" ] || die "unexpected bundle id"
 [ "$VERSION" = "$EXPECTED_VERSION" ] || echo "warning: version $VERSION, expected $EXPECTED_VERSION (checksums and module numbers will not match)" >&2
+fi
 
 # 3. Copy into OUT/app-snapshot.
 SNAP="$OUT/app-snapshot"
 [ -e "$SNAP" ] && die "$SNAP already exists; remove it or pick another OUT_DIR"
 mkdir -p "$SNAP"
-info "copying www/, Info.plist, config.xml → $SNAP"
+info "copying www/ → $SNAP"
 cp -R "$APP/www" "$SNAP/www"
-cp "$APP/Info.plist" "$APP/config.xml" "$SNAP/"
+[ "$PLATFORM" = ios ] && cp "$APP/Info.plist" "$APP/config.xml" "$SNAP/"
 find "$SNAP" \( -name '.DS_Store' -o -name '._*' \) -delete
 
 # 4. Verify against the manifest.
 info "verifying against SHA256SUMS"
 (
   cd "$OUT"
-  grep '  app-snapshot/' "$HERE/SHA256SUMS" > "$OUT/.sums-app"
+  grep '  app-snapshot/' "$SUMS" > "$OUT/.sums-app"
   bad=$(shasum -a 256 -c "$OUT/.sums-app" 2>/dev/null | grep -vc ': OK$' || true)
   total=$(wc -l < "$OUT/.sums-app" | tr -d ' ')
   extra=$(comm -13 <(sed 's/^[0-9a-f]*  //' "$OUT/.sums-app" | sort) \
@@ -84,7 +107,7 @@ info "verifying against SHA256SUMS"
     echo "    app-snapshot: all $total files match" >&2
   else
     echo "    app-snapshot: $bad of $total files differ or are missing, $extra extra files" >&2
-    echo "    (run: cd $OUT && shasum -a 256 -c $HERE/SHA256SUMS | grep -v OK)" >&2
+    echo "    (run: cd $OUT && shasum -a 256 -c $SUMS | grep -v OK)" >&2
   fi
 )
 
@@ -103,7 +126,7 @@ fi
 
 (
   cd "$OUT"
-  grep '  deob/' "$HERE/SHA256SUMS" > "$OUT/.sums-deob"
+  grep '  deob/' "$SUMS" > "$OUT/.sums-deob"
   bad=$(shasum -a 256 -c "$OUT/.sums-deob" 2>/dev/null | grep -vc ': OK$' || true)
   total=$(wc -l < "$OUT/.sums-deob" | tr -d ' ')
   rm -f "$OUT/.sums-deob"
@@ -114,9 +137,19 @@ fi
   fi
 )
 # 6. Readable names (names.json + export tables), same line numbers as deob/.
+NAMES="$HERE/names.json"
+if [ "$PLATFORM" = android ]; then
+  # Module aliases translated to Android IDs; hand-written local names are dropped (identifiers differ per build).
+  NAMES="$OUT/names.android.json"
+  (cd "$HERE" && ${RUN[@]+"${RUN[@]}"} node -e '
+    const fs = require("fs"); const [names, map, out] = process.argv.slice(1);
+    const n = JSON.parse(fs.readFileSync(names)), m = JSON.parse(fs.readFileSync(map)).modules;
+    const modules = Object.fromEntries(Object.entries(n.modules).filter(([k]) => m[k]).map(([k, v]) => [m[k], v]));
+    fs.writeFileSync(out, JSON.stringify({ modules, names: {} }, null, 2));' "$HERE/names.json" "$MODMAP" "$NAMES")
+fi
 info "naming identifiers → $OUT/annotated"
-(cd "$HERE" && ${RUN[@]+"${RUN[@]}"} node annotate.mjs "$OUT/deob" "$OUT/annotated" names.json)
-(cd "$HERE" && ${RUN[@]+"${RUN[@]}"} node map.mjs "$OUT/annotated" "$OUT/map.md" names.json)
+(cd "$HERE" && ${RUN[@]+"${RUN[@]}"} node annotate.mjs "$OUT/deob" "$OUT/annotated" "$NAMES")
+(cd "$HERE" && ${RUN[@]+"${RUN[@]}"} node map.mjs "$OUT/annotated" "$OUT/map.md" "$NAMES")
 
 # 7. Reading view: wakaru turns Babel output back into modern JS (async/await, classes, let/const). Line numbers change
 #    and the result is ES modules, so it is for reading only; patches go on deob/. Skipped where wakaru has no binary.
